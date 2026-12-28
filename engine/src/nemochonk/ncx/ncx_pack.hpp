@@ -49,14 +49,15 @@ enum Code : int {
     C_R4_IQ3S = 41, C_R4_IQ3XXS = 42, C_R4_IQ2_32 = 43, C_R4_IQ2_16 = 44, C_R4_IQ1_16 = 45, C_R4_IQ1_32 = 46
 #else
     C_R4_IQ3S_32 = 41, C_R4_IQ3XXS_32 = 42, C_R4_IQ2_32 = 43,
-    C_R4_IQ1_32 = 44, C_R4_IQ2_16 = 45, C_R4_IQ1_16 = 46
+    C_R4_IQ1_32 = 44, C_R4_IQ2_16 = 45, C_R4_IQ1_16 = 46,
+    C_Q2_K = 48, C_Q5_K = 49, C_Q6_K = 50
 #endif
 };
 #if defined(STRATA_USE_HIP)
 inline bool code_is_gguf_iq(int code) { return code >= C_IQ1_S && code <= C_R4_IQ1_32; }
 #else
 inline bool code_is_r4(int code) { return code >= C_R4_IQ3S_32 && code <= C_R4_IQ1_16; }
-inline bool code_is_gguf_iq(int code) { return code >= C_IQ1_S && code <= C_R4_IQ1_16; }
+inline bool code_is_gguf_iq(int code) { return code >= C_IQ1_S && code <= C_Q6_K; }
 inline int r4_code_for(int code) {
     switch (code) {
         case C_IQ3_S:   return C_R4_IQ3S_32;

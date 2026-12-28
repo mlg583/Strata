@@ -42,6 +42,7 @@ struct Engine::C2Step {
     std::vector<cudaEvent_t> ev_free;
     std::vector<int> missed;                  // absent experts of this token
     bool synced = false;                      // `on` and the table of the card agree with tier.res
+    ncx::c2::ExpertWork xw;                   // GGUF experts on the card; empty with NCX_C2_XW=0: the former kernels
     int budget = 64;
     ncx::NcxCpuExpertJob jobs[ncx::c2::ROWS * TOPK];
     // NCX_C2_TIME
@@ -83,6 +84,7 @@ bool Engine::c2_ready(int M) {
     c->on.assign(tier.res.size(), 0);
     c->busy.assign((size_t)tier.nslots, 0);
     c->inflight.assign(tier.res.size(), 0);
+    if (pack.is_gguf && ncx::c2::experts_on()) ncx::c2::experts_init(c->xw);
     if (const char* v = std::getenv("NCX_C2_BUDGET")) c->budget = std::max(0, std::atoi(v));
     if (!async_promo || promo_budget <= 0) c->budget = 0;
     c->timing = std::getenv("NCX_C2_TIME") && std::atoi(std::getenv("NCX_C2_TIME")) != 0;
@@ -106,10 +108,7 @@ void Engine::c2_mixer(Layer& l, bool sel, int M) {
     }
     Dsa& d = l.dsa;
     const ncx::c2::Dev* dev = c2->dev;
-    qlin(d.wq, d_normed, M, d_dsa_q);
-    bf16_linear(d_normed, d.wk, d_dsa_k, M, ATT_HD, H);
-    bf16_linear(d_normed, d.wv, d_dsa_v, M, ATT_HD, H);
-    bf16_linear(d_normed, d.idx_wk, d_idx_k, M, IDX_HD, H);
+    dsa_in(d, M);
     nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, M, IDX_HD, DSA_EPS, st);
     ncx::c2::launch_dsa_append(d_dsa_k, d_dsa_v, d_idx_kn, (bf16*)d.kc, (bf16*)d.vc, d.ikc, dev, M, st);
     if (sel) {
@@ -137,8 +136,7 @@ void Engine::c2_slice(int m, bool sel, int M) {
         Layer& p = L[(size_t)c.moe[(size_t)m - 1]];
         ncx::c2::launch_sum(c.d_src + (m - 1), xs.y, c.d_y, d_topk_wts, d_zroute, M, st);
         nc_rmsnorm_bf16(d_zroute, p.latent_norm, d_znorm, M, LAT, EPS, st);
-        bf16_linear(d_znorm, p.up, d_routed_out, M, H, LAT);
-        nc_wide_write(d_streams, d_routed_out, d_shared_out, p.f_write, p.f_ret, MAX_FORGET, M, H, R, st, pack.is_gguf);
+        qlin_write(p.up, d_znorm, M, false, p.f_write, p.f_ret, d_routed_out, d_shared_out);
     }
     const int from = m ? c.moe[(size_t)m - 1] + 1 : 0, to = m < nm ? c.moe[(size_t)m] : (int)L.size();
     for (int i = from; i < to; ++i) {
@@ -163,9 +161,14 @@ void Engine::c2_slice(int m, bool sel, int M) {
     nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, M, NEXP, TOPK, ROUTED_SCALE, true, st);
     bf16_linear(d_shortcut, l.down, d_latent, M, LAT, H);
     ncx::c2::launch_publish(d_topk_ids, d_latent, c.dev, c.d_pub + m, M, st);
-    ncx::launch_expert_prep(d_latent, M, xs, st);
-    ncx::set_expert_rows(M);
-    ncx::launch_expert_pairs(d_tab_all + (size_t)l.moe_slot * NEXP, d_topk_ids, nullptr, M * TOPK, TOPK, CLAMP, d_e8p, xs, st);
+    const size_t g0 = (size_t)l.moe_slot * NEXP;  // a GGUF tensor has one format: that of its first expert
+    if (pack.is_gguf && c.xw.a && ncx::c2::experts_supported(h_tab_meta[g0].c1, h_tab_meta[g0].c2)) {
+        ncx::c2::launch_experts(d_tab_all + g0, d_topk_ids, d_latent, M, TOPK, h_tab_meta[g0].c1, h_tab_meta[g0].c2, CLAMP, true, c.xw, xs.y, st);
+    } else {
+        ncx::launch_expert_prep(d_latent, M, xs, st);
+        ncx::set_expert_rows(M);
+        ncx::launch_expert_pairs(d_tab_all + g0, d_topk_ids, nullptr, M * TOPK, TOPK, CLAMP, d_e8p, xs, st);
+    }
     if (l.mixer) c2_mixer(l, sel, M);
     nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, M, H, R, EPS, st, pack.is_gguf, nullptr);
     qlin(l.sh_w1, d_ffn_in, M, d_shared_inter);

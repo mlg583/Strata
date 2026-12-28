@@ -97,8 +97,8 @@ bool Engine::load_dmtp(const std::string& path) {
     l.attn_norm = up_bf16(p + "attention_norm.weight", 1, H);
     Dsa& d = l.dsa;
     d.wq = up_q(p + "attention.wq.weight", ATT_HEADS * ATT_HD, H);
-    d.wk = up_bf16(p + "attention.wk.weight", ATT_HD, H);
-    d.wv = up_bf16(p + "attention.wv.weight", ATT_HD, H);
+    d.wk.bf = up_bf16(p + "attention.wk.weight", ATT_HD, H);
+    d.wv.bf = up_bf16(p + "attention.wv.weight", ATT_HD, H);
     d.wo = up_q(p + "attention.wo.weight", H, ATT_HEADS * ATT_HD);
     // Indexer-free MTP: skip all 7 attention.indexer.* tensors and full max_ctx BF16 kc/vc/ikc;
     // allocate bounded power-of-2 symmetric-INT8 NoPE KV ring instead (~4 MiB @ 8K, ~8 MiB @ 16K).
@@ -112,8 +112,8 @@ bool Engine::load_dmtp(const std::string& path) {
     l.sc_norm = up_bf16(p + "shortcut_moe_pre_norm.weight", 1, H);
     l.gate = up_bf16(p + "gate.weight", NEXP, H);
     l.router_bias = up_f32(p + "router_biases", NEXP);
-    l.down = up_bf16(p + "routed_expert_down_proj.weight", LAT, H);
-    l.up = up_bf16(p + "routed_expert_up_proj.weight", H, LAT);
+    l.down.bf = up_bf16(p + "routed_expert_down_proj.weight", LAT, H);
+    l.up.bf = up_bf16(p + "routed_expert_up_proj.weight", H, LAT);
     l.sh_w1 = up_q(p + "shared_experts.w1.weight", IDIM, H);
     l.sh_w2 = up_q(p + "shared_experts.w2.weight", H, IDIM);
     // Omit 4-slot LoRA / LiteTree adapter tensors (~6.2 MiB saved): chained autoregressive depth 2-3 runs directly on mtp_layers.0!
@@ -434,19 +434,19 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row) 
         nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, 1, NEXP, H, st2);
         ncx::launch_mtp_router_topk(d_router, l.router_bias, m.d_res_mask, d_topk_ids, d_topk_wts,
                                     1, NEXP, m.topk, ROUTED_SCALE, m.router_mode, st2);
-        nc_bf16_linear(cb, d_shortcut, l.down, d_latent, 1, LAT, H, st2);
+        nc_bf16_linear(cb, d_shortcut, l.down.bf, d_latent, 1, LAT, H, st2);
         ncx::set_gguf_iq_experts(false);
         ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, 1, m.topk, CLAMP, d_e8p, xs, d_zroute, st2);
         ncx::set_gguf_iq_experts(pack.is_gguf);
         nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, 1, LAT, EPS, st2);
-        nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, 1, H, LAT, st2);
+        nc_bf16_linear(cb, d_znorm, l.up.bf, d_routed_out, 1, H, LAT, st2);
         CK(cudaEventRecord(ev_join, st2));
     }
 
     if (!reuse_row) {
         nc_rmsnorm_bf16(u0_ptr, l.attn_norm, d_normed, 1, H, EPS, st);
-        nc_bf16_linear(cb, d_normed, d.wk, d_dsa_k, 1, ATT_HD, H, st);
-        nc_bf16_linear(cb, d_normed, d.wv, d_dsa_v, 1, ATT_HD, H, st);
+        nc_bf16_linear(cb, d_normed, d.wk.bf, d_dsa_k, 1, ATT_HD, H, st);
+        nc_bf16_linear(cb, d_normed, d.wv.bf, d_dsa_v, 1, ATT_HD, H, st);
         ncx::launch_mtp_kv_ring_append(d_dsa_k, d_dsa_v, m.kc_i8, m.vc_i8, m.ks_f32, m.vs_f32,
                                        m.d_ring_meta, 0, 1, m.W_mtp, st);
     }
@@ -466,12 +466,12 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row) 
         nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, 1, NEXP, H, st);
         ncx::launch_mtp_router_topk(d_router, l.router_bias, m.d_res_mask, d_topk_ids, d_topk_wts,
                                     1, NEXP, m.topk, ROUTED_SCALE, m.router_mode, st);
-        nc_bf16_linear(cb, d_shortcut, l.down, d_latent, 1, LAT, H, st);
+        nc_bf16_linear(cb, d_shortcut, l.down.bf, d_latent, 1, LAT, H, st);
         ncx::set_gguf_iq_experts(false);
         ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, 1, m.topk, CLAMP, d_e8p, xs, d_zroute, st);
         ncx::set_gguf_iq_experts(pack.is_gguf);
         nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, 1, LAT, EPS, st);
-        nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, 1, H, LAT, st);
+        nc_bf16_linear(cb, d_znorm, l.up.bf, d_routed_out, 1, H, LAT, st);
     }
 
     ncx::launch_mtp_res3_rmsnorm(m.u1, d_shared_out, d_routed_out, m.norm_out, h_out, 1, H, EPS, st);

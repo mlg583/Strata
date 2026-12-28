@@ -165,6 +165,11 @@ int code_from_name(const std::string& n) {
     if (n == "IQ4_XS") return C_IQ4_XS;
     if (n == "Q4_K") return C_Q4_K;
     if (n == "Q8_0") return C_Q8_0;
+#if !defined(STRATA_USE_HIP)
+    if (n == "Q2_K") return C_Q2_K;
+    if (n == "Q5_K") return C_Q5_K;
+    if (n == "Q6_K") return C_Q6_K;
+#endif
     return 0;
 }
 
@@ -191,6 +196,11 @@ uint64_t matrix_bytes(int code, uint64_t rows, uint64_t cols) {
         case C_IQ4_XS:  return n / 256 * 136;
         case C_Q4_K:    return n / 256 * 144;
         case C_Q8_0:    return n / 32 * 34;
+#if !defined(STRATA_USE_HIP)
+        case C_Q2_K:    return n / 256 * 84;
+        case C_Q5_K:    return n / 256 * 176;
+        case C_Q6_K:    return n / 256 * 210;
+#endif
 #if defined(STRATA_USE_HIP)
         case C_R4_IQ3S:
         case C_R4_IQ3XXS:
@@ -481,6 +491,11 @@ static int gguf_type_to_ncx_code(uint32_t gt) {
     switch (gt) {
         case 0:  return C_F32;
         case 8:  return C_Q8_0;
+#if !defined(STRATA_USE_HIP)
+        case 10: return C_Q2_K;
+        case 13: return C_Q5_K;
+        case 14: return C_Q6_K;
+#endif
         case 12: return C_Q4_K;
         case 16: return C_IQ2_XXS;
         case 17: return C_IQ2_XS;
@@ -500,6 +515,11 @@ static const char* ncx_code_name(int c) {
         case C_F32: return "F32";
         case C_BF16: return "BF16";
         case C_Q8_0: return "Q8_0";
+#if !defined(STRATA_USE_HIP)
+        case C_Q2_K: return "Q2_K";
+        case C_Q5_K: return "Q5_K";
+        case C_Q6_K: return "Q6_K";
+#endif
         case C_Q4_K: return "Q4_K";
         case C_IQ1_S: return "IQ1_S";
         case C_IQ1_M: return "IQ1_M";
