@@ -17,6 +17,7 @@
 #include "ncx_prefill_clamp.hpp"
 #include "ncx_cpu_expert.hpp"
 #include "ncx_kernels.hpp"
+#include "ncx_c2_step.hpp"
 #include "ncx_kvarena.hpp"
 #include "ncx_pack.hpp"
 #include "ncx_elastic_hip.hpp"
@@ -1611,6 +1612,22 @@ struct Engine {
     }
 
     // ---- DMTP-5 speculative drafting (ncx_dmtp.inc) ----
+    // one written token as a fixed list of graphs (ncx_c2_step.inc)
+    struct C2Step;
+    C2Step* c2 = nullptr;
+    bool c2_logits = false;      // the last graph of the last token has filled d_logits
+    bool c2_ready(int M);        // M rows: 1, or a window (record_hist)
+    void c2_mixer(Layer& l, bool sel, int M);
+    void c2_slice(int m, bool sel, int M);
+    void c2_capture(bool sel, int M);
+    void c2_capture_long(int top);
+    void c2_land(bool all);
+    void c2_settle();
+    void c2_places();
+    void c2_promote(uint64_t clock0);
+    void c2_wait(const volatile uint32_t* flag, uint32_t seq);
+    void c2_forward(const int* ids, int M);
+    int c2_rows() const;
     bool record_hist = false;
     std::function<void(int, int)> tap_cb;  // debug (ncx ident): called after each layer of an eager forward with (layer index, rows)
     bool overlap_in_graphs = false;  // the mixer on a 2nd stream inside the captured graphs of FULL mode: follows acfg.shortcut_overlap (sp-trunk: md5-identical to the 1-stream graphs); NCX_OVERLAP_GRAPH=0/1 overrides
@@ -3301,6 +3318,7 @@ void Engine::setup_experts() {
 
 void Engine::shrink_hot_pool_for_kv(size_t want_free) {
     if (!pool_elastic || tier.nhot_active <= 0) return;
+    c2_settle();  // an expert still on its way would be entered later, in a place that is gone
     CK(cudaStreamSynchronize(st));
     if (st2) CK(cudaStreamSynchronize(st2));
     if (st3) CK(cudaStreamSynchronize(st3));
@@ -3353,6 +3371,7 @@ void Engine::shrink_hot_pool_for_kv(size_t want_free) {
 
 void Engine::restore_hot_pool_after_kv() {
     if (!pool_elastic || tier.nhot_active >= tier.nhot) return;
+    c2_settle();  // an expert still on its way would be entered later, in a place that is gone
     const size_t mapped = pool_arena.grow_to(pool_arena.reserved_bytes());
     int nh = tier.nhot_active;
     while (nh < tier.nhot && tier.slot_off[(size_t)nh] + tier.slot_cap[(size_t)nh] <= mapped) ++nh;
@@ -3408,6 +3427,7 @@ bool Engine::ensure_kv_for(int tokens) {
 int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     if (pp_on) return pp_T;
     tmax = ncx::clamp_prefill_tmax(tmax, Tmax);
+    c2_settle();
     if (kv_elastic && pos + n_tokens <= max_ctx) {
         if (!ensure_kv_for(pos + n_tokens)) { std::fprintf(stderr, "elastic KV: out of memory growing to %d tokens\n", pos + n_tokens); std::exit(5); }
     }
@@ -4850,6 +4870,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
 
 void Engine::reset() {
     if (pp_on) pp_end();
+    c2_settle();
     pos = 0;
     if (stc) CK(cudaStreamSynchronize(stc));
     std::fill(promo_pending.begin(), promo_pending.end(), 0);
@@ -5066,6 +5087,8 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
 
 void Engine::forward(const int* ids, int T) {
     if (pp_on && T <= 8) pp_end();  // decode steps / verify windows run on the captured graphs of the small scratch
+    if (T <= 8 && c2_ready(T)) { c2_forward(ids, T); return; }
+    c2_settle();
     ++promo_gen;
     if (T > (pp_on ? Tcap : Tmax) || pos + T > max_ctx) { std::fprintf(stderr, "forward: T=%d pos=%d exceeds limits (pp_on=%d Tcap=%d Tmax=%d max_ctx=%d)\n", T, pos, pp_on ? 1 : 0, Tcap, Tmax, max_ctx); std::fflush(stderr); std::exit(4); }
     const double th_fwd0 = now_s();
@@ -5578,9 +5601,11 @@ void Engine::forward(const int* ids, int T) {
 void Engine::logits(int row0, int n) {
     static const int dbg_skip = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;
     if ((dbg_skip & 2) && n == 1) return;
+    if (c2_logits && row0 == 0 && n <= c2_rows()) return;
     qlin_f32(lm_head, d_final_h + (size_t)row0 * H, n, d_logits);
 }
 
+#include "ncx_c2_step.inc"
 #include "ncx_dmtp.inc"
 #include "ncx_fastmtp.inc"
 #include "ncx_fastmtp_prof.inc"
@@ -5919,7 +5944,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "image needs --vision, --image, --ids-file\n");
         return 1;
     }
-    e.want_hist = (cmd == "serve" && spec_arg != 0) || cmd == "spec2" || !dmtp_path.empty();  // load_dmtp allocates history even with --spec 0
+    e.want_hist = (cmd == "serve" && spec_arg != 0) || cmd == "spec2" || !dmtp_path.empty() || (cmd == "golden" && std::getenv("NCX_GOLDEN_WINDOW"));  // load_dmtp allocates history even with --spec 0
     NcxVision vision_enc;
     double vision_load_s = 0;
     {
@@ -6562,6 +6587,8 @@ int main(int argc, char** argv) {
         if (!ncx::json_parse(txt.data(), txt.size(), j, err)) { std::fprintf(stderr, "prompts: %s\n", err.c_str()); return 1; }
         { std::error_code ec; std::filesystem::create_directories(out, ec); if (ec) { std::fprintf(stderr, "cannot create output dir: %s\n", ec.message().c_str()); return 1; } }
         std::vector<float> host((size_t)e.logit_rows * VOCAB);
+        const int golden_window = std::getenv("NCX_GOLDEN_WINDOW") ? std::min(8, std::atoi(std::getenv("NCX_GOLDEN_WINDOW"))) : 0;
+        if (golden_window > 1) gdp_hist_setup(e);
         int done = 0;
         for (size_t pi = (size_t)first; pi < j.arr.size() && done < max_prompts; ++pi, ++done) {
             const ncx::Json& pj = j.arr[pi];
@@ -6585,9 +6612,27 @@ int main(int argc, char** argv) {
             std::vector<int> tids((size_t)n * 64);
             std::vector<float> tvals((size_t)n * 64), tlse((size_t)n), tat((size_t)n * 64, 0.f);
             const int ppc = e.pp_begin(n, tmax);
-            for (int o = 0; o < n; o += ppc) {
-                const int T = std::min(ppc, n - o);
-                e.forward(ids.data() + o, T);
+            // NCX_GOLDEN_WINDOW=W: as drafted text is checked, windows of 2 to W tokens whose tail is wrong and taken back; the rows of the right tokens are recorded
+            const int gw = golden_window;
+            int step = ppc;
+            for (int o = 0; o < n; o += step) {
+                int T = std::min(ppc, n - o);
+                if (gw > 1 && o > 0) {
+                    const int W = 2 + (o * 5) % (gw - 1);
+                    T = std::min(n - o, 1 + (o * 7) % W);
+                    std::vector<int> win((size_t)W);
+                    for (int r = 0; r < W; ++r) win[(size_t)r] = r < T ? ids[(size_t)(o + r)] : ids[(size_t)((o * 13 + r * 31) % n)];
+                    const int p0 = e.pos;
+                    e.record_hist = true;
+                    e.forward(win.data(), W);
+                    e.record_hist = false;
+                    ncx::launch_gdp_commit(e.mtp.d_gdp_commit, e.mtp.n_gdp_commit, T, GDP_HEADS, -1e30f, e.st);
+                    e.pos = p0 + T;
+                } else {
+                    if (gw > 1) T = 1;
+                    e.forward(ids.data() + o, T);
+                }
+                step = T;
                 for (int r0 = 0; r0 < T; r0 += e.logit_rows) {
                     const int m = std::min(e.logit_rows, T - r0);
                     e.logits(r0, m);
