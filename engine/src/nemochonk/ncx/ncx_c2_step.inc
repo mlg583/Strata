@@ -28,7 +28,7 @@ struct Engine::C2Step {
     float* d_y = nullptr;
     ncx::c2::Dev* dev = nullptr;
     std::vector<int> moe;                     // layers with experts, in order
-    std::vector<cudaGraphExec_t> graphs[ncx::c2::ROWS + 1][2];  // [rows][1]: the attention reads the DSA_TOPK best rows (context longer than that), [0]: every row
+    std::vector<cudaGraphExec_t> graphs[ncx::c2::ROWS + 1][4];  // +2: with the control vector; [rows][1]: the attention reads the DSA_TOPK best rows (context longer than that), [0]: every row
     bool seen[ncx::c2::ROWS + 1] = {};        // a window of that many rows has been through the former path
     int rows = 0;                             // rows of d_logits filled by the last graph
     uint32_t seq = 0;
@@ -103,7 +103,7 @@ void Engine::c2_mixer(Layer& l, bool sel, int M) {
     nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, M, H, R, EPS, st, pack.is_gguf, nullptr);
     if (l.mixer == 1) {
         run_gdp(l, M, true);
-        qlin_write(l.gdp.wo, d_gdp_onorm, M, false, l.a_write, l.a_ret, d_mixer, nullptr);
+        qlin_write(l.gdp.wo, d_gdp_onorm, M, false, l.a_write, l.a_ret, d_mixer, nullptr, l.blk);
         return;
     }
     Dsa& d = l.dsa;
@@ -120,7 +120,7 @@ void Engine::c2_mixer(Layer& l, bool sel, int M) {
         ncx::c2::launch_dsa_topk(d_idx_scores, stride, d_idx_topk, dev, DSA_TOPK, M, st);
     }
     ncx::c2::launch_dsa_attention(d_dsa_q, (const bf16*)d.kc, (const bf16*)d.vc, sel ? d_idx_topk : nullptr, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, dev, M, st);
-    qlin_write(d.wo, d_dsa_o, M, false, l.a_write, l.a_ret, d_mixer, nullptr);
+    qlin_write(d.wo, d_dsa_o, M, false, l.a_write, l.a_ret, d_mixer, nullptr, l.blk);
 }
 
 // The kernels of graph m for M rows, launched on st (captured by the caller). Same kernels and same order of the arithmetic as forward() with that many rows.
@@ -136,7 +136,7 @@ void Engine::c2_slice(int m, bool sel, int M) {
         Layer& p = L[(size_t)c.moe[(size_t)m - 1]];
         ncx::c2::launch_sum(c.d_src + (m - 1), xs.y, c.d_y, d_topk_wts, d_zroute, M, st);
         nc_rmsnorm_bf16(d_zroute, p.latent_norm, d_znorm, M, LAT, EPS, st);
-        qlin_write(p.up, d_znorm, M, false, p.f_write, p.f_ret, d_routed_out, d_shared_out);
+        qlin_write(p.up, d_znorm, M, false, p.f_write, p.f_ret, d_routed_out, d_shared_out, p.blk);
     }
     const int from = m ? c.moe[(size_t)m - 1] + 1 : 0, to = m < nm ? c.moe[(size_t)m] : (int)L.size();
     for (int i = from; i < to; ++i) {
@@ -147,7 +147,7 @@ void Engine::c2_slice(int m, bool sel, int M) {
             qlin(l.d_w1, d_ffn_in, M, d_dense_inter);
             const bool fuse = !l.d_w2.bf;
             if (!fuse) nc_clamped_relu2_inplace(d_dense_inter, (int64_t)M * 12288, CLAMP, st);
-            qlin_write(l.d_w2, d_dense_inter, M, fuse, l.f_write, l.f_ret, d_ffn_out, nullptr);
+            qlin_write(l.d_w2, d_dense_inter, M, fuse, l.f_write, l.f_ret, d_ffn_out, nullptr, l.blk);
         }
     }
     if (m == nm) {
@@ -180,7 +180,7 @@ void Engine::c2_capture(bool sel, int M) {
     const double t0 = now_s();
     size_t nodes = 0, free0 = 0, free1 = 0, tot = 0;
     ncx_mem_info(&free0, &tot);
-    auto& gs = c.graphs[M][sel];
+    auto& gs = c.graphs[M][(sel ? 1 : 0) + (steer ? 2 : 0)];
     CK(cudaStreamSynchronize(st));
     for (int m = 0; m <= (int)c.moe.size(); ++m) {
         cudaGraph_t gr = nullptr;
@@ -205,7 +205,7 @@ void Engine::c2_capture(bool sel, int M) {
 void Engine::c2_capture_long(int top) {
     if (!c2 || max_ctx <= DSA_TOPK) return;
     for (int M = 1; M <= top; ++M) {
-        if (!c2->seen[M] || !c2->graphs[M][1].empty()) continue;
+        if (!c2->seen[M] || !c2->graphs[M][steer ? 3 : 1].empty()) continue;
         record_hist = M > 1;
         c2_capture(true, M);
     }
@@ -338,14 +338,14 @@ void Engine::c2_forward(const int* ids, int M) {
     }
     ++promo_gen;
     const bool sel = pos + 1 > DSA_TOPK;
-    auto& gs = c.graphs[M][sel];
+    auto& gs = c.graphs[M][(sel ? 1 : 0) + (steer ? 2 : 0)];
     if (gs.empty()) c2_capture(sel, M);
     c2_places();
     const uint32_t seq = ++c.seq;
     c.in->pos = pos;
     c.in->seq = seq;
     c.in->emb_bytes = (int32_t)((emb_row_bytes * (size_t)M + 15) & ~(size_t)15);  // the card copies 16 bytes at a time
-    for (int r = 0; r < M; ++r) std::memcpy(c.in->emb + (size_t)r * emb_row_bytes, emb_host.data() + (size_t)ids[r] * emb_row_bytes, emb_row_bytes);
+    for (int r = 0; r < M; ++r) std::memcpy(c.in->emb + (size_t)r * emb_row_bytes, emb_host.data() + (size_t)(ids[r] & ~ncx::STEER_SALT) * emb_row_bytes, emb_row_bytes);
     if ((heat_rows += M) >= 64) { for (float& h : tier.heat) h *= 0.75f; heat_rows = 0; }
     c.missed.clear();
     const uint64_t clock0 = tier.clock;

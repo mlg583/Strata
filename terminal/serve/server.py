@@ -1800,7 +1800,7 @@ class StrataEngine:
                     and all(isinstance(x, int) and not isinstance(x, bool) for x in hold)
                     and hold[0] > 0 and hold[1] >= 0):
                 keys += f" hold={hold[0]}:{hold[1]}"
-            return keys
+            return keys + StrataEngine.projection_key(sampling)            # cvec=0|1: the control vector for this request (an engine without one ignores it)
         if ling32:
             # Ling-3.2-Air (serve/ling32_kind.py): the GEN keys it takes are temperature, top_p, top_k and seed; anything else is `ERR unsupported key` (a request that asks for min_p
             # or a penalty is refused with a 400 before this: ling32_kind.refuse)

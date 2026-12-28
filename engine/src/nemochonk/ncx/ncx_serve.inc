@@ -534,10 +534,10 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                      conv_cache_mib, conv_cache_slots, conv_min_tokens);
     }
     std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
-                "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d\n",
+                "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d%s\n",
                 VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
                 (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0,
-                conv_on ? conv_cache_mib : 0, conv_on ? conv_cache_slots : 0);
+                conv_on ? conv_cache_mib : 0, conv_on ? conv_cache_slots : 0, e.d_steer ? " cvec=1" : "");
     std::printf("READY %d stop hold\n", e.max_ctx);
     std::fflush(stdout);
 
@@ -679,7 +679,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         int hold_n = -1, hold_id = -1;
         uint64_t seed = 0;
         bool has_seed = false;
-        bool prefill_only = false;
+        bool prefill_only = false, want_steer = true;
         std::vector<std::string> image_paths;
         std::string tok, csv, predcsv;
         auto parse_hold = [](const std::string& val, int& out_n, int& out_id) -> bool {
@@ -717,6 +717,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 if (endp != v.c_str() && *endp == '\0') { seed = (uint64_t)uv; has_seed = true; }
             }
             else if (k == "prefill") prefill_only = std::atoi(v.c_str()) != 0;
+            else if (k == "cvec") want_steer = std::atoi(v.c_str()) != 0;  // the control vector for this request; not said: on
             else if (k == "image") image_paths.push_back(ncx_pct_decode(v));
             else if (k == "predict") predcsv = v;  // nc-fastmtp: predicted output (token ids): a draft source of the verify loop
             else if (k == "hold") parse_hold(v, hold_n, hold_id);
@@ -740,6 +741,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             for (int t : ids) if (t < 0 || t >= VOCAB) { bad = true; break; }
             if (bad) { std::printf("ERR bad_token\n"); std::fflush(stdout); continue; }
         }
+        e.steer = e.d_steer && want_steer;
+        if (e.steer) ids[0] |= ncx::STEER_SALT;  // saved prefixes of the two kinds of requests never match
         if ((int)ids.size() >= e.max_ctx) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
         std::mt19937_64 rng(has_seed ? seed : strata::nemochonk::nc_random_seed());
         const uint64_t h0 = e.tier.hits, m0 = e.tier.misses;

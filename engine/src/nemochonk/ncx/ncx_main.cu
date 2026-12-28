@@ -20,6 +20,7 @@
 #include "ncx_c2_experts_pp.hpp"
 #include "ncx_c2_experts.hpp"
 #include "ncx_c2_step.hpp"
+#include "ncx_steer.hpp"
 #include "ncx_c2_dsa_pp.hpp"
 #include "ncx_c2_gdp_pp.hpp"
 #include "ncx_c2_trunk.hpp"
@@ -334,6 +335,7 @@ struct Dsa {
     bf16 *ikc = nullptr;
 };
 struct Layer {
+    int blk = -1;  // block of the published model (mixer + FFN), as control vectors count them
     int lid = 0, mixer = 0 /*0 none,1 gdp,2 dsa*/, ffn = 0 /*0 none,1 dense,2 moe*/, moe_slot = -1;
     bf16* attn_norm = nullptr;
     float *a_read = nullptr, *a_write = nullptr, *a_ret = nullptr;
@@ -799,6 +801,17 @@ struct Engine {
     size_t bytes_trunk = 0, bytes_experts = 0, bytes_state = 0;
     int pos = 0;
     std::string taps_dir;
+    // control vector (ncx_steer.hpp): loaded with --control-vector-scaled; steer: this request uses it
+    std::string steer_file;
+    float steer_scale = 1.f;
+    int steer_lo = 0, steer_hi = 1 << 20;
+    const float* d_steer = nullptr;
+    std::vector<char> steer_has;
+    bool steer = false;
+    bool steers(int blk) const { return steer && blk >= 0 && steer_has[(size_t)blk]; }
+    void steer_out(int blk, bf16* a, const bf16* b, int T) {  // a (+ b): what the sub-layer is about to write
+        if (steers(blk)) ncx::launch_steer(a, b, d_steer + (size_t)blk * H, steer_scale, T, H, st);
+    }
 
     // scratch
     float* d_streams = nullptr;
@@ -1438,8 +1451,15 @@ struct Engine {
     bool pf_pending = false;
     cudaEvent_t ev_rd = nullptr;  // the routed branch has read the wide streams (the mixer branch may update them)
     bool use_fuse2 = std::getenv("NCX_FUSE2") != nullptr && std::atoi(std::getenv("NCX_FUSE2")) != 0;  // fused route/up/epilogue kernels: off by default (tokens differ from the unfused path, gain < 1%)
-    bool fuse_decode_ok(int T) const { return T == 1 && use_fuse2 && !sub_cb && !peer && !acfg.trunk_dp; }
-    void qlin_write(const QLin& w, bf16* x, int T, bool act, const float* wp, const float* rp, bf16* ybuf, const bf16* extra) {
+    bool fuse_decode_ok(int T) const { return T == 1 && use_fuse2 && !steer && !sub_cb && !peer && !acfg.trunk_dp; }
+    void qlin_write(const QLin& w, bf16* x, int T, bool act, const float* wp, const float* rp, bf16* ybuf, const bf16* extra, int blk = -1) {
+        if (steers(blk)) {  // the product and the write are two steps here: the change is made between them
+            if (act) qlin_act(w, x, T, ybuf); else qlin(w, x, T, ybuf);
+            steer_out(blk, ybuf, extra, T);
+            if (extra) nc_wide_write(d_streams, extra, ybuf, wp, rp, MAX_FORGET, T, H, R, st, pack.is_gguf);
+            else nc_wide_write(d_streams, ybuf, nullptr, wp, rp, MAX_FORGET, T, H, R, st, pack.is_gguf);
+            return;
+        }
         if (!pack.is_gguf && !w.bf && !w.is_qsub() && !w.is_iq() && fuse_decode_ok(T) && use_fused && ncx::gemv_fused_supported(w.K) && w.N == H) {
             ncx::WrArgs wr;
             wr.streams = d_streams; wr.wp = wp; wr.rp = rp; wr.extra = extra; wr.mf = MAX_FORGET;
@@ -1586,7 +1606,7 @@ struct Engine {
 
     void embed_rows(const int* ids, int T, int pos_base = -1) {
         if (emb_inflight && ev_emb_done) { CK(cudaEventSynchronize(ev_emb_done)); emb_inflight = false; }
-        for (int t = 0; t < T; ++t) std::memcpy(h_emb_raw + (size_t)t * emb_row_bytes, emb_host.data() + (size_t)ids[t] * emb_row_bytes, emb_row_bytes);
+        for (int t = 0; t < T; ++t) std::memcpy(h_emb_raw + (size_t)t * emb_row_bytes, emb_host.data() + (size_t)(ids[t] & ~ncx::STEER_SALT) * emb_row_bytes, emb_row_bytes);
         if (embed_t->code == ncx::C_BF16) {
             CK(cudaMemcpyAsync(d_emb, h_emb_raw, (size_t)T * emb_row_bytes, cudaMemcpyHostToDevice, st));
             if (ev_emb_done) { CK(cudaEventRecord(ev_emb_done, st)); emb_inflight = true; }
@@ -2144,6 +2164,22 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     if (moe_slot != (int)pack.moe_ids.size()) {
         std::fprintf(stderr, "moe layer count mismatch: found %d, manifest says %d\n", moe_slot, (int)pack.moe_ids.size());
         return false;
+    }
+    {
+        int nb = 0;
+        for (auto& l : L) { if (l.mixer) ++nb; l.blk = nb - 1; }
+        if (!steer_file.empty()) {
+            std::vector<float> rows;
+            std::string serr;
+            if (nb != 40) serr = "this pack has " + std::to_string(nb) + " blocks, not 40";
+            if (!serr.empty() || !ncx::steer_read(steer_file, nb, H, rows, steer_has, serr)) { std::fprintf(stderr, "[ncx] control vector: %s\n", serr.c_str()); return false; }
+            int on = 0;
+            for (int b = 0; b < nb; ++b) { if (b < steer_lo || b > steer_hi) steer_has[(size_t)b] = 0; on += steer_has[(size_t)b]; }
+            float* d = dalloc<float>(rows.size(), &bytes_trunk);
+            CK(cudaMemcpy(d, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice));
+            d_steer = d;
+            std::fprintf(stderr, "[ncx] control vector: %d of %d blocks, strength %.2f, on for requests that do not say cvec=0\n", on, nb, steer_scale);
+        }
     }
     pack.release_sec1();
     double t1 = now_s();
@@ -4119,13 +4155,13 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
                     } else {
                         run_dsa(l.dsa, pos + off, Tc, true);
                     }
-                    qlin_write(l.mixer == 1 ? l.gdp.wo : l.dsa.wo, (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o), Tc, false, l.a_write, l.a_ret, d_mixer, nullptr);
+                    qlin_write(l.mixer == 1 ? l.gdp.wo : l.dsa.wo, (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o), Tc, false, l.a_write, l.a_ret, d_mixer, nullptr, l.blk);
                 }
                 if (l.ffn == 1) {
                     nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
                     qlin(l.d_w1, d_ffn_in, Tc, d_dense_inter);
                     nc_clamped_relu2_inplace(d_dense_inter, (int64_t)Tc * 12288, CLAMP, st);
-                    qlin_write(l.d_w2, d_dense_inter, Tc, false, l.f_write, l.f_ret, d_ffn_out, nullptr);
+                    qlin_write(l.d_w2, d_dense_inter, Tc, false, l.f_write, l.f_ret, d_ffn_out, nullptr, l.blk);
                 }
             }
             if (l.mixer == 1) ++gdp_idx;
@@ -4150,7 +4186,7 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
                 } else {
                     run_dsa(l.dsa, pos + off, Tc, true);
                 }
-                qlin_write(l.mixer == 1 ? l.gdp.wo : l.dsa.wo, (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o), Tc, false, l.a_write, l.a_ret, d_mixer, nullptr);
+                qlin_write(l.mixer == 1 ? l.gdp.wo : l.dsa.wo, (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o), Tc, false, l.a_write, l.a_ret, d_mixer, nullptr, l.blk);
             }
         }
         if (l.mixer == 1) ++gdp_idx;
@@ -4209,6 +4245,7 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
             nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
             qlin(l.sh_w1, d_ffn_in, Tc, d_shared_inter);
             qlin_act(l.sh_w2, d_shared_inter, Tc, d_shared_out);
+            steer_out(l.blk, d_routed_out, d_shared_out, Tc);
             nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, Tc, H, R, st, pack.is_gguf);
         }
         pmark("super_out");
@@ -5331,14 +5368,16 @@ void Engine::forward(const int* ids, int T) {
         bf16* m_in = (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o);
         if (use_wstep && fuse_ffn_read) {
             qlin(wo, m_in, T, d_mixer);
+            steer_out(l.blk, d_mixer, nullptr, T);
             pw = {d_mixer, nullptr, l.a_write, l.a_ret};
             flush_wstep(l.f_read, l.ffn_norm, d_ffn_in, nullptr, nullptr, nullptr);
             ffn_in_ready = true;
         } else if (use_wstep && l.ffn == 0) {
             qlin(wo, m_in, T, d_mixer);
+            steer_out(l.blk, d_mixer, nullptr, T);
             pw = {d_mixer, nullptr, l.a_write, l.a_ret};
         } else {
-            qlin_write(wo, m_in, T, false, l.a_write, l.a_ret, d_mixer, nullptr);
+            qlin_write(wo, m_in, T, false, l.a_write, l.a_ret, d_mixer, nullptr, l.blk);
         }
         pmark(l.mixer == 1 ? "mixer_gdp" : "mixer_dsa");
         if (sub_cb) { sub_cb("normed", d_normed, (size_t)T * H * 2); sub_cb("mixer", d_mixer, (size_t)T * H * 2); }
@@ -5570,11 +5609,13 @@ void Engine::forward(const int* ids, int T) {
             if (use_wstep) {
                 if (fuse_dact) qlin_act(l.d_w2, d_dense_inter, T, d_ffn_out);
                 else qlin(l.d_w2, d_dense_inter, T, d_ffn_out);
+                steer_out(l.blk, d_ffn_out, nullptr, T);
                 pw = {d_ffn_out, nullptr, l.f_write, l.f_ret};
             } else {
-                qlin_write(l.d_w2, d_dense_inter, T, fuse_dact, l.f_write, l.f_ret, d_ffn_out, nullptr);
+                qlin_write(l.d_w2, d_dense_inter, T, fuse_dact, l.f_write, l.f_ret, d_ffn_out, nullptr, l.blk);
             }
         } else if (l.ffn == 2 && sh_early_done) {
+            steer_out(l.blk, d_routed_out, d_shared_out, T);
             if (use_wstep) pw = {d_routed_out, d_shared_out, l.f_write, l.f_ret};
             else nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, pack.is_gguf);
             hts(3);
@@ -5584,7 +5625,7 @@ void Engine::forward(const int* ids, int T) {
             if (sub_cb) { sub_cb("ffn_in", d_ffn_in, (size_t)T * H * 2); sub_cb("shared_inter", d_shared_inter, (size_t)T * IDIM * 2); }
             const bool late_write = defer_pool || peer || use_wstep;  // the routed output is produced after the shared expert (or deferred via wide_step)
             if (late_write) { if (!(dbgp & 8)) qlin_act(l.sh_w2, d_shared_inter, T, d_shared_out); }
-            else qlin_write(l.sh_w2, d_shared_inter, T, true, l.f_write, l.f_ret, d_shared_out, d_routed_out);
+            else qlin_write(l.sh_w2, d_shared_inter, T, true, l.f_write, l.f_ret, d_shared_out, d_routed_out, l.blk);
             hts(3);
             if (defer_pool) {  // routed tail: the copies issued before the mixer have had the mixer + shared expert to finish
                 run_moe_pool(l, T, 3);  // wait for the router ids (the mixer + shared expert are queued), classify, start the copies / CPU experts
@@ -5606,6 +5647,7 @@ void Engine::forward(const int* ids, int T) {
                     sub_cb("routed_out", d_routed_out, (size_t)T * H * 2);
                 }
             }
+            if (late_write) steer_out(l.blk, d_routed_out, d_shared_out, T);
             if (use_wstep) pw = {d_routed_out, d_shared_out, l.f_write, l.f_ret};
             else if (late_write) nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, pack.is_gguf);
         }
@@ -5628,7 +5670,7 @@ void Engine::forward(const int* ids, int T) {
         if (graphs && L[(size_t)i].mixer != 2) {
             int j = i;
             while (j < nl && L[(size_t)j].mixer != 2) ++j;
-            const uint64_t key = ((uint64_t)i * 1000 + (uint64_t)j) * 64 + (uint64_t)T * 2 + (record_hist ? 1u : 0u);
+            const uint64_t key = ((uint64_t)i * 1000 + (uint64_t)j) * 64 + (uint64_t)T * 2 + (record_hist ? 1u : 0u) + (steer ? 1ull << 40 : 0);
             cudaGraphExec_t ge = nullptr;
             for (auto& g : seg_graphs) if (g.first == key) ge = g.second;
             if (!ge) {
@@ -5977,11 +6019,15 @@ int main(int argc, char** argv) {
         }
         if (cmd.empty()) { std::fprintf(stderr, "ncx: no command (use serve / --serve, --info FILE, --version)\n"); return 1; }
     }
+    if (cmd == "steertest") return ncx::steer_test();
     if (cmd == "pptest") return cmd_pptest();  // sp-pp-trunk: INT8 MMA trunk prefill GEMM unit test (no model)
     if (cmd == "gbench") return ncx::gemv_bench_main();  // trunk GEMV microbench (no model)
 #if defined(STRATA_USE_HIP)
     if (cmd == "vmmtest") return ncx_vmmtest();  // elastic KV buffers: independence + kernel write / read-back
 #endif
+    std::string steer_file;
+    float steer_scale = 1.f;
+    int steer_lo = 0, steer_hi = 1 << 20;
     std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file, gpu_ids_arg;
     bool info_kv = false;
     bool vision_gpu = false;
@@ -6025,6 +6071,9 @@ int main(int argc, char** argv) {
         else if (a == "--conversation-cache-mib") conv_cache_mib_arg = std::atoi(nx().c_str());
         else if (a == "--conversation-cache-slots") conv_cache_slots_arg = std::atoi(nx().c_str());
         else if (a == "--conversation-cache-min-tokens") conv_cache_min_tokens_arg = std::atoi(nx().c_str());
+        else if (a == "--control-vector-scaled") { if (!ncx::steer_arg(nx(), steer_file, steer_scale)) { std::fprintf(stderr, "--control-vector-scaled expects FILE or FILE:SCALE\n"); return 2; } }
+        else if (a == "--control-vector-layer-range") { steer_lo = std::atoi(nx().c_str()); steer_hi = std::atoi(nx().c_str()); }
+        else if (a == "--cvec-mode") { if (nx() != "project") { std::fprintf(stderr, "--cvec-mode: only project is supported\n"); return 2; } }
         else if (a == "--vision") vision_pack = nx();
         else if (a == "--vision-mode") vision_mode = nx();
         else if (a == "--image") image_path = nx();
@@ -6110,6 +6159,11 @@ int main(int argc, char** argv) {
         e.kv_source = "from --kv";
     }
     e.taps_dir = taps;
+    e.steer_file = steer_file;
+    e.steer_scale = steer_scale;
+    e.steer_lo = steer_lo;
+    e.steer_hi = steer_hi;
+    e.steer = !steer_file.empty() && cmd != "serve";  // serve: each request decides
     e.cpu_threads = cpu_experts_arg;
     e.prof = std::getenv("NCX_PROF") != nullptr;
     g_prof_engine = &e;
