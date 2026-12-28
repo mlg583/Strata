@@ -284,10 +284,28 @@ static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& c
     return true;
 }
 
+// Tekken reserves ids < 1000 for control tokens, but only the named ones in
+// tokenizer-serve/vocab.json are ever legitimate output. The rest are unnamed
+// <SPECIAL_n> placeholders: sampling them self-reinforces into garbage, so they
+// are never samplable (sampled or greedy). Allowlist = named ids from vocab.json.
+static bool ncx_forbidden_special(int id) {
+    if (id < 0 || id >= 1000) return false;
+    switch (id) {
+        case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 8:
+        case 9: case 10: case 11: case 12: case 13: case 14: case 15: case 16:
+        case 17: case 18: case 19: case 24: case 25: case 32: case 33: case 34:
+        case 35: case 36: case 37:
+            return false;
+        default:
+            return true;
+    }
+}
+
 // host sampler over the top candidates of one logits row (temperature, top_k, top_p, min_p)
 static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
     const int NC = 512;
     auto safe_lg = [&](int id) -> float {
+        if (ncx_forbidden_special(id)) return -1e30f;
         const float v = lg[(size_t)id];
         return std::isfinite(v) ? v : -1e30f;
     };
@@ -314,6 +332,12 @@ static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, flo
 }
 
 static int ncx_sample_cands(ncx::LogitCand* cands, int cnt, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+    {  // Drop unnamed <SPECIAL_n> placeholders before any sampling math.
+        int w = 0;
+        for (int r = 0; r < cnt; ++r) if (!ncx_forbidden_special(cands[r].id)) cands[w++] = cands[r];
+        cnt = w;
+        if (cnt == 0) return -1;  // every surviving candidate was a placeholder: caller must fall back to the full row
+    }
     const int NC = 512;
     const int n_sort = std::min(cnt, (top_k > 0 ? std::min(NC, top_k) : NC));
     if (cnt > n_sort) {
@@ -384,7 +408,10 @@ static int ncx_sample_gpu_ptr(Engine& e, const float* d_row_logits, std::vector<
         if (cnt > 0 && cnt <= MAX_CAND) {
             CK(cudaMemcpyAsync(h_cands, d_cands, (size_t)cnt * sizeof(ncx::LogitCand), cudaMemcpyDeviceToHost, e.st));
             CK(cudaStreamSynchronize(e.st));
-            return ncx_sample_cands(h_cands, cnt, temp, top_p, min_p, top_k, rng);
+            int picked = ncx_sample_cands(h_cands, cnt, temp, top_p, min_p, top_k, rng);
+            if (picked >= 0) return picked;
+            // All surviving candidates were placeholders: fall through to the
+            // full-row host sampler below (it masks forbidden ids itself).
         }
     }
     CK(cudaMemcpy(row.data(), d_row_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
@@ -450,7 +477,10 @@ struct NcxBatchSampler {
             const int cnt = (int)h_cnt[r];
             h_cnt[r] = -1;  // consume once; never allow stale reuse across cycles
             if (cnt > 0 && cnt <= FAST_CAND) {
-                return ncx_sample_cands(h_cands + (size_t)r * FAST_CAND, cnt, temp, top_p, min_p, top_k, rng);
+                int picked = ncx_sample_cands(h_cands + (size_t)r * FAST_CAND, cnt, temp, top_p, min_p, top_k, rng);
+                if (picked >= 0) return picked;
+                // All surviving candidates were placeholders: fall back to the
+                // single-row path, which re-filters the full row.
             }
         }
         return ncx_sample_gpu_ptr(e, e.d_logits + (size_t)r * VOCAB, row, temp, top_p, min_p, top_k, rng);
@@ -517,6 +547,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
     int live_prompt_len = 0;  // prompt length of the live conversation's most recent turn (#10551)
     uint64_t clock = 0;
     const size_t conv_cache_bytes = conv_on ? (size_t)conv_cache_mib * 1048576ull : 0ull;
+    struct NcxCachedImg { uint64_t hash = 0, bytes = 0, used = 0; int nt = 0; std::vector<uint16_t> emb; };
+    const size_t img_cache_max_bytes = (size_t)(std::getenv("NCX_IMG_CACHE_MIB") ? std::max(0, std::atoi(std::getenv("NCX_IMG_CACHE_MIB"))) : 256) * 1048576ull;
+    std::vector<NcxCachedImg> img_cache;
+    size_t img_cache_bytes = 0;
+    uint64_t img_cache_clock = 0;
     std::vector<std::unique_ptr<NcxParkedConv>> parked;
     size_t parked_bytes = 0;
     uint64_t park_clock = 0, park_evictions = 0;
@@ -756,39 +791,96 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const size_t chosen_pc = chosen ? chosen->toks.size() : 0;
         std::vector<NcxImgSig> new_live_imgs;
         bool has_new_img_tokens = false;
+        e.img_pos_map.clear();
+        e.img_count = 0;
+        e.img_next = 0;
         if (has_img) {
-            // Only encode images that are NOT already inside the matched prefix checkpoint!
             const size_t img_skip = chosen ? chosen->imgs.size() : 0;
             if (chosen) new_live_imgs = chosen->imgs;
-            std::vector<uint16_t> all;
-            size_t total_new = 0;
+            const size_t n_req_new = image_paths.size() - img_skip;
+            struct PendingImg { size_t k = 0; bool hit = false, ok = false; int ih = 0, iw = 0, gh = 0, gw = 0, nt = 0; std::vector<float> chw; std::vector<uint16_t> emb; };
+            std::vector<PendingImg> pimgs(n_req_new);
+            size_t max_borrow_need = 0;
             bool bad = false;
-            for (size_t k = img_skip; k < image_paths.size(); ++k) {
-                std::vector<float> chw;
-                int ih = 0, iw = 0, gh = 0, gw = 0;
-                std::string verr;
-                std::vector<uint16_t> emb;
+            std::string verr;
+            for (size_t idx = 0; idx < n_req_new; ++idx) {
+                const size_t k = img_skip + idx;
+                PendingImg& pi = pimgs[idx]; pi.k = k;
+                if (img_cache_max_bytes > 0 && (req_img_h[k] != 0 || req_img_b[k] != 0)) {
+                    for (auto& ce : img_cache) {
+                        if (ce.hash == req_img_h[k] && ce.bytes == req_img_b[k]) {
+                            ce.used = ++img_cache_clock; pi.hit = pi.ok = true; pi.nt = ce.nt; pi.emb = ce.emb;
+                            std::fprintf(stderr, "[ncx] vision cache hit: %d tokens (0.0 ms)\n", pi.nt);
+                            break;
+                        }
+                    }
+                }
+                if (pi.hit) continue;
                 try {
-                    if (!ncx_load_image_rgb(image_paths[k], 0, 0, chw, &ih, &iw) || !vis->encode(chw.data(), ih, iw, emb, gh, gw, verr)) {
-                        std::printf("ERR image_failed %s\n", verr.c_str());
-                        bad = true;
-                        break;
+                    if (!ncx_load_image_rgb(image_paths[k], 0, 0, pi.chw, &pi.ih, &pi.iw)) {
+                        std::printf("ERR image_failed load_failed\n"); bad = true; break;
                     }
                 } catch (const std::bad_alloc&) {
-                    std::printf("ERR image_failed out_of_memory\n");
-                    bad = true;
-                    break;
+                    std::printf("ERR image_failed out_of_memory\n"); bad = true; break;
                 } catch (const std::exception& ex) {
-                    std::printf("ERR image_failed %s\n", ex.what());
-                    bad = true;
-                    break;
+                    std::printf("ERR image_failed %s\n", ex.what()); bad = true; break;
                 }
-                const int nt = gh * gw;
-                total_new += (size_t)nt;
-                all.insert(all.end(), emb.begin(), emb.end());
-                new_live_imgs.push_back(NcxImgSig{req_img_h[k], req_img_b[k], nt});
+                if (!vis->on_gpu()) max_borrow_need = std::max(max_borrow_need, vis->gpu_borrow_need_bytes(pi.ih, pi.iw));
             }
             if (bad) { std::fflush(stdout); continue; }
+            static const bool vis_borrow_on = !std::getenv("NCX_VISION_BORROW") || std::atoi(std::getenv("NCX_VISION_BORROW")) != 0;
+            std::vector<Engine::PPEvict> vis_ev;
+            void* d_vis_arena = (!vis->on_gpu() && vis_borrow_on && max_borrow_need > 0) ? e.borrow_vision_arena(max_borrow_need, vis_ev) : nullptr;
+            for (size_t idx = 0; idx < n_req_new; ++idx) {
+                PendingImg& pi = pimgs[idx];
+                if (pi.hit) continue;
+                const char* mode = vis->on_gpu() ? "GPU" : "CPU";
+                try {
+                    if (d_vis_arena) {
+                        if (vis->encode_borrowed(pi.chw.data(), pi.ih, pi.iw, d_vis_arena, max_borrow_need, e.st, e.cb, pi.emb, pi.gh, pi.gw, verr)) {
+                            pi.ok = true; mode = "GPU-borrowed";
+                        } else {
+                            std::fprintf(stderr, "[ncx] vision GPU-borrowed fallback to CPU: %s\n", verr.c_str()); verr.clear();
+                        }
+                    }
+                    if (!pi.ok) {
+                        if (!vis->encode(pi.chw.data(), pi.ih, pi.iw, pi.emb, pi.gh, pi.gw, verr)) {
+                            std::printf("ERR image_failed %s\n", verr.c_str()); bad = true; break;
+                        }
+                        pi.ok = true;
+                    }
+                } catch (const std::bad_alloc&) {
+                    std::printf("ERR image_failed out_of_memory\n"); bad = true; break;
+                } catch (const std::exception& ex) {
+                    std::printf("ERR image_failed %s\n", ex.what()); bad = true; break;
+                }
+                pi.nt = pi.gh * pi.gw;
+                std::fprintf(stderr, "[ncx] vision encode (%s): %dx%d -> %d tokens in %.1f ms (patch %.1f, 30L %.1f, proj %.1f)\n",
+                             mode, pi.iw, pi.ih, pi.nt, vis->last_ms[3], vis->last_ms[0], vis->last_ms[1], vis->last_ms[2]);
+                if (img_cache_max_bytes > 0 && (req_img_h[pi.k] != 0 || req_img_b[pi.k] != 0)) {
+                    const size_t ebytes = pi.emb.size() * 2;
+                    if (ebytes <= img_cache_max_bytes) {
+                        while (!img_cache.empty() && img_cache_bytes + ebytes > img_cache_max_bytes) {
+                            size_t vi = 0;
+                            for (size_t ci = 1; ci < img_cache.size(); ++ci) if (img_cache[ci].used < img_cache[vi].used) vi = ci;
+                            img_cache_bytes -= img_cache[vi].emb.size() * 2;
+                            img_cache.erase(img_cache.begin() + (long)vi);
+                        }
+                        img_cache.push_back(NcxCachedImg{req_img_h[pi.k], req_img_b[pi.k], ++img_cache_clock, pi.nt, pi.emb});
+                        img_cache_bytes += ebytes;
+                    }
+                }
+            }
+            if (d_vis_arena) e.restore_vision_arena(vis_ev);
+            if (bad) { std::fflush(stdout); continue; }
+            std::vector<uint16_t> all;
+            size_t total_new = 0;
+            for (size_t idx = 0; idx < n_req_new; ++idx) {
+                PendingImg& pi = pimgs[idx];
+                total_new += (size_t)pi.nt;
+                all.insert(all.end(), pi.emb.begin(), pi.emb.end());
+                new_live_imgs.push_back(NcxImgSig{req_img_h[pi.k], req_img_b[pi.k], pi.nt});
+            }
             size_t n10_tail = 0;
             for (size_t i = chosen_pc; i < ids.size(); ++i) n10_tail += (ids[i] == 10);
             if (n10_tail != total_new) {
@@ -799,16 +891,19 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             e.img_emb.swap(all);
             e.img_count = total_new;
             e.img_next = 0;
+            e.img_span_start = (int)chosen_pc;
+            e.img_pos_map.assign(ids.size() - chosen_pc, -1);
+            int32_t next_ir = 0;
+            for (size_t i = chosen_pc; i < ids.size(); ++i) if (ids[i] == 10) e.img_pos_map[i - chosen_pc] = next_ir++;
             has_new_img_tokens = (total_new > 0);
             e.img_active = has_new_img_tokens;
         }
         const double t0 = now_s();
-        bool mtp_live = e.mtp.loaded && g_serve_spec && !has_new_img_tokens;  // the MTP cells are kept in step through this request
+        bool mtp_live = e.mtp.loaded && g_serve_spec;  // keep DMTP-5 active across image turns as well
         bool have_prev = false;
         if (use_parked) {
             best_parked->used = ++park_clock;
             park_live(best_parked);
-            if (!best_parked_ckpt->mtp_ok) mtp_live = false;
             have_prev = true;
             const double tr0 = now_s();
             size_t h2d_bytes = 0;
@@ -824,6 +919,10 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 continue;
             }
             reused = (int)best_parked_ckpt->toks.size();
+            if (!best_parked_ckpt->mtp_ok) {
+                if ((int)ids.size() - reused > e.mtp.W_mtp) { e.mtp.reset_ring(reused); have_prev = false; }
+                else mtp_live = false;
+            }
             live = best_parked_ckpt->toks;
             live_imgs = new_live_imgs;
             cks.clear();
@@ -845,10 +944,13 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             std::printf("RESUME %d\n", reused);
         } else if (best) {
             if (conv_on && live.size() > best->toks.size() && (int)(live.size() - ncx_lcp(live, ids, live.size())) >= conv_min_tokens) park_live();
-            if (!best->mtp_ok) mtp_live = false;
             have_prev = true;
             ncx_ckpt_restore(e, *best);
             reused = (int)best->toks.size();
+            if (!best->mtp_ok) {
+                if ((int)ids.size() - reused > e.mtp.W_mtp) { e.mtp.reset_ring(reused); have_prev = false; }
+                else mtp_live = false;
+            }
             const_cast<NcxCkpt*>(best)->used = ++clock;
             live.resize((size_t)reused);  // KV beyond the resume point is about to be overwritten
             live_imgs = new_live_imgs;
@@ -899,9 +1001,10 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
 #else
         static const bool serve_super_env = !std::getenv("NCX_SERVE_SUPER") || std::atoi(std::getenv("NCX_SERVE_SUPER")) != 0;
 #endif
-        const bool allow_super_serve = serve_super_env && !has_new_img_tokens && (pp_main_end - o) > tmax;
+        static const bool img_pp_on = !std::getenv("NCX_IMG_PP") || std::atoi(std::getenv("NCX_IMG_PP")) != 0;
+        const bool allow_super_serve = serve_super_env && (!has_new_img_tokens || img_pp_on) && (pp_main_end - o) > tmax;
         // P07/P15: pass allow_super=true ONLY when server super-batching can actually run (never waste ~1.96 GiB of hot experts on unused buffers).
-        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(pp_main_end - o, tmax, allow_super_serve);
+        const int ppc = (!has_new_img_tokens || img_pp_on) ? e.pp_begin(pp_main_end - o, tmax, allow_super_serve) : tmax;
         auto publish_super_ckpt = [&](int pos_len, std::vector<uint8_t>&& blob, bool ck_mtp_ok, std::vector<uint16_t>&& ck_hprev) {
             if (!prefix_cache || pos_len < 16 || live.size() < (size_t)pos_len) return;
             std::vector<NcxImgSig> c_imgs;
@@ -1073,6 +1176,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
             if (stop_req()) { stopped = true; break; }
         }
+        e.img_active = false;
+        e.img_pos_map.clear();
         const double pp_ms = (now_s() - t0) * 1000.0;
         if (stopped) {
             if (e.pp_on) e.pp_end();
@@ -1093,7 +1198,16 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         // ---- decode ----
         if (!std::isfinite(temp) || temp < 0.f) temp = 0.f;
         auto pick = [&]() -> int {
-            if (temp <= 0.f) return e.argmax_row0();
+            if (temp <= 0.f) {
+                int r = e.argmax_row0();
+                if (!ncx_forbidden_special(r)) return r;
+                // Rare: argmax is an unnamed placeholder. Rescan the host row
+                // and take the best allowed token instead of the GPU argmax.
+                CK(cudaMemcpy(row.data(), e.d_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
+                int best = r; float bv = -1e30f;
+                for (int i = 0; i < VOCAB; ++i) if (!ncx_forbidden_special(i) && row[(size_t)i] > bv) { bv = row[(size_t)i]; best = i; }
+                return best;
+            }
             return ncx_sample_gpu(e, row, temp, top_p, min_p, top_k, rng);
         };
         int next = pick();
