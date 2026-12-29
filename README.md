@@ -1,3 +1,5 @@
+> **This is an unofficial branch.** It combines antchonk by Makdok and six open Strata pull requests for NemoChonk on NVIDIA cards. [Measurements, credits and limits](docs/combined-build/README.md). For normal use, get [Strata itself](https://github.com/Niko1221/Strata).
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
